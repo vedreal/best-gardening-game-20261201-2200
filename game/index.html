@@ -1,0 +1,1260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloom Acres — a gardening game</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d2b1a; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: default; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Bloom Acres: plant seeds, water them, chase off pests and harvest before the Harvest Festival"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Bloom Acres — a complete gardening game.
+   Plant seeds, keep the soil watered, squash the aphids, harvest at the
+   right moment and earn 600 coins before Winter ends to win the Harvest
+   Festival. Four seasons, six crops, upgrades, pests, wilting, levels.
+   Everything is drawn in code on one canvas; sounds are WebAudio; no
+   network requests, no images, no libraries. */
+
+// ---------------------------------------------------------------- config
+const W = 1280, H = 720;
+const STEP = 1 / 60;
+const DAY_LEN = 12;            // seconds per day
+const DAYS_PER_SEASON = 5;
+const SEASON_LEN = DAY_LEN * DAYS_PER_SEASON;   // 60 s
+const YEAR_LEN = SEASON_LEN * 4;                // 240 s
+const GOAL_EARNED = 2000;      // coins earned by end of Winter to win
+const SEASONS = [
+  { name: 'Spring', sky: ['#8ec9ee', '#dff3ff'], hill: '#7fae62', ground: '#8a6b46', leaf: '#5da24a', mult: 'Carrots & strawberries love it' },
+  { name: 'Summer', sky: ['#5fb2ef', '#cfeeff'], hill: '#6fae4e', ground: '#9a7a4a', leaf: '#4c9a3d', mult: 'Tomatoes & sunflowers thrive' },
+  { name: 'Autumn', sky: ['#e8a35c', '#f7ddb0'], hill: '#a87c3f', ground: '#8a6b46', leaf: '#c07f2e', mult: 'Pumpkins ripen fast' },
+  { name: 'Winter', sky: ['#9db4cc', '#e8eef4'], hill: '#b9c4c9', ground: '#7d7468', leaf: '#7d8a7a', mult: 'Everything grows slowly' },
+];
+const CROPS = {
+  carrot:     { name: 'Carrot',     cost: 5,  grow: 12, sell: 12,  unlock: 1, col: '#e86a2c', dark: '#b34a16', seasons: { spring: 1.25, summer: 1, autumn: 1, winter: 0.6 },  blurb: 'Fast and reliable' },
+  tomato:     { name: 'Tomato',     cost: 10, grow: 20, sell: 26,  unlock: 1, col: '#d9382b', dark: '#a11f16', seasons: { spring: 1, summer: 1.3, autumn: 1, winter: 0.5 },    blurb: 'Summer favourite' },
+  sunflower:  { name: 'Sunflower',  cost: 15, grow: 28, sell: 40,  unlock: 2, col: '#f2b705', dark: '#c78d00', seasons: { spring: 1, summer: 1.25, autumn: 1.1, winter: 0.5 }, blurb: 'Tall and sunny' },
+  pumpkin:    { name: 'Pumpkin',    cost: 25, grow: 40, sell: 70,  unlock: 2, col: '#e8821e', dark: '#b35c0e', seasons: { spring: 0.9, summer: 1, autumn: 1.35, winter: 0.5 }, blurb: 'Big autumn prize' },
+  strawberry: { name: 'Strawberry', cost: 20, grow: 32, sell: 55,  unlock: 3, col: '#e83e6b', dark: '#b01e47', seasons: { spring: 1.3, summer: 1.1, autumn: 0.9, winter: 0.5 }, blurb: 'Sweet spring berry' },
+  moonmelon:  { name: 'Moonmelon',  cost: 40, grow: 55, sell: 120, unlock: 4, col: '#59b8a6', dark: '#2f7d6e', seasons: { spring: 1, summer: 1, autumn: 1, winter: 0.8 },   blurb: 'Rare, glows at dusk' },
+};
+const CROP_KEYS = Object.keys(CROPS);
+const LEVEL_XP = [0, 40, 100, 200, 350];   // xp needed for levels 1..5 (index = level-1)
+const UPGRADES = {
+  bed:    { name: 'Extra bed row',  cost: 80,  max: 2, blurb: '+4 plots' },
+  can:    { name: 'Big can', cost: 60, max: 1, blurb: '3x3 water' },
+  scare:  { name: 'Scarecrow',      cost: 50,  max: 1, blurb: 'fewer pests' },
+  fert:   { name: 'Fertilizer x3',  cost: 30,  max: 99, blurb: '+40% growth' },
+};
+const COLS = 6, ROWS0 = 4, ROW_MAX = 6;
+const GARDEN = { x: 116, y: 116, colW: 136, plotW: 120 };
+// Rows shrink a little as beds are added so six rows still fit above the dock.
+function rowH(w) { return w.rows <= 4 ? 110 : w.rows === 5 ? 92 : 76; }
+function plotH(w) { return rowH(w) - 22; }
+const PANEL = { x: 952, y: 108, w: 304, h: 532 };
+const DOCK = { x: 24, y: 584, w: 912, h: 112 };
+
+// ---------------------------------------------------------------- utils
+function mulberry32(seed) {
+  let a = seed | 0;
+  return function () {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function fmt(n) { return String(Math.floor(n)); }
+
+// ---------------------------------------------------------------- audio
+// Tiny WebAudio synth: no files, everything generated. Created lazily on
+// the first user gesture so browsers allow it; silent in shot mode.
+const AudioSys = {
+  ctx: null, master: null, muted: false, musicOn: true, nextNote: 0,
+  init() {
+    if (this.ctx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.35;
+      this.master.connect(this.ctx.destination);
+    } catch (e) { this.ctx = null; }
+  },
+  tone(freq, dur, type, vol, slideTo) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.2, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq || 1200;
+    const g = this.ctx.createGain(); g.gain.value = vol || 0.25;
+    src.connect(f); f.connect(g); g.connect(this.master); src.start(t);
+  },
+  plant() { this.tone(320, 0.12, 'triangle', 0.22, 520); },
+  water() { this.noise(0.35, 0.22, 900); this.tone(180, 0.25, 'sine', 0.08, 120); },
+  harvest() { this.tone(660, 0.1, 'triangle', 0.2); setTimeout(() => this.tone(880, 0.14, 'triangle', 0.2), 70); setTimeout(() => this.tone(1320, 0.18, 'triangle', 0.16), 140); },
+  coin() { this.tone(988, 0.09, 'square', 0.1); setTimeout(() => this.tone(1319, 0.16, 'square', 0.09), 60); },
+  squash() { this.noise(0.12, 0.3, 500); this.tone(140, 0.12, 'sawtooth', 0.14, 60); },
+  error() { this.tone(160, 0.18, 'square', 0.12, 110); },
+  levelup() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => this.tone(f, 0.22, 'triangle', 0.2), i * 90)); },
+  season() { this.tone(440, 0.2, 'sine', 0.15); setTimeout(() => this.tone(587, 0.25, 'sine', 0.15), 120); },
+  click() { this.tone(700, 0.05, 'triangle', 0.12); },
+  // Gentle music: a soft pad arpeggio, one note per beat, C major pentatonic.
+  musicTick(now) {
+    if (!this.ctx || this.muted || !this.musicOn) return;
+    if (now < this.nextNote) return;
+    this.nextNote = now + 0.42;
+    const scale = [261.6, 293.7, 329.6, 392.0, 440.0, 523.3];
+    const f = scale[Math.floor(Math.random() * scale.length)];
+    this.tone(f, 0.5, 'sine', 0.045);
+    if (Math.random() < 0.25) this.tone(f / 2, 0.9, 'sine', 0.03);
+  },
+};
+
+// ---------------------------------------------------------------- world
+function newPlot() { return { crop: null, growth: 0, moisture: 0, wilt: 0, pest: null }; }
+
+function createWorld(seed) {
+  const rng = mulberry32(seed);
+  const plots = [];
+  for (let i = 0; i < COLS * ROWS0; i++) plots.push(newPlot());
+  return {
+    rng, seed,
+    screen: 'title',            // title | play | paused | over
+    time: 0, yearTime: 0, day: 1, seasonIdx: 0,
+    coins: 40, earned: 0, xp: 0, level: 1,
+    seeds: { carrot: 2, tomato: 1, sunflower: 0, pumpkin: 0, strawberry: 0, moonmelon: 0 },
+    harvested: { carrot: 0, tomato: 0, sunflower: 0, pumpkin: 0, strawberry: 0, moonmelon: 0 },
+    fertilizer: 0,
+    up: { bed: 0, can: 0, scare: 0 },
+    plots, rows: ROWS0,
+    tool: 'can', selectedSeed: 'carrot',
+    particles: [], floaters: [], toasts: [],
+    stats: { planted: 0, watered: 0, harvested: 0, squashed: 0, lost: 0 },
+    pestTimer: 14, clouds: [], birds: [],
+    won: false, over: false, best: 0,
+    msg: '', msgT: 0, speed: 1, hover: null, shake: 0,
+  };
+}
+
+function seasonOf(w) { return SEASONS[w.seasonIdx]; }
+function seasonMult(w, key) { return CROPS[key].seasons[SEASONS[w.seasonIdx].name.toLowerCase()]; }
+function plotXY(w, i) {
+  const col = i % COLS, row = Math.floor(i / COLS);
+  return { x: GARDEN.x + col * GARDEN.colW, y: GARDEN.y + row * rowH(w) };
+}
+function levelFor(xp) {
+  let lv = 1;
+  for (let i = 0; i < LEVEL_XP.length; i++) if (xp >= LEVEL_XP[i]) lv = i + 1;
+  return lv;
+}
+function addXp(w, n) {
+  w.xp += n;
+  const lv = levelFor(w.xp);
+  if (lv > w.level) {
+    w.level = lv;
+    w.coins += 15 * lv;
+    w.earned += 0; // bonus coins are a gift, not earnings
+    toast(w, 'Level ' + lv + '! New seeds unlocked. + ' + (15 * lv) + ' coins gift');
+    AudioSys.levelup();
+  }
+}
+function toast(w, text) {
+  w.toasts.push({ text, t: 0 });
+  if (w.toasts.length > 3) w.toasts.shift();
+}
+function floater(w, x, y, text, col) {
+  w.floaters.push({ x, y, text, col: col || '#fff', t: 0 });
+}
+function burst(w, x, y, col, n, spd) {
+  for (let i = 0; i < (n || 10); i++) {
+    const a = w.rng() * Math.PI * 2, s = (spd || 60) * (0.4 + w.rng() * 0.8);
+    w.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, t: 0, life: 0.6 + w.rng() * 0.5, col, r: 2 + w.rng() * 3 });
+  }
+}
+function say(w, text) { w.msg = text; w.msgT = 3; }
+
+// ---------------------------------------------------------------- actions
+function buySeed(w, key) {
+  const c = CROPS[key];
+  if (w.level < c.unlock) { say(w, c.name + ' unlocks at level ' + c.unlock); AudioSys.error(); return false; }
+  if (w.coins < c.cost) { say(w, 'Not enough coins for ' + c.name + ' (' + c.cost + 'c)'); AudioSys.error(); return false; }
+  w.coins -= c.cost; w.seeds[key]++; AudioSys.coin();
+  return true;
+}
+function plantAt(w, i) {
+  const p = w.plots[i];
+  if (!p || p.crop) return false;
+  const key = w.selectedSeed;
+  if (w.seeds[key] <= 0) { say(w, 'No ' + CROPS[key].name + ' seeds left, buy some in the shop'); AudioSys.error(); return false; }
+  w.seeds[key]--;
+  p.crop = key; p.growth = 0; p.moisture = 65; p.wilt = 0; p.pest = null;
+  w.stats.planted++; addXp(w, 2);
+  const xy = plotXY(w, i);
+  burst(w, xy.x + GARDEN.plotW / 2, xy.y + GARDEN.plotH / 2, '#8a6b46', 8, 40);
+  AudioSys.plant();
+  return true;
+}
+function waterPlots(w, i) {
+  // Big can waters the plot and its neighbours.
+  const targets = [i];
+  if (w.up.can) {
+    const col = i % COLS, row = Math.floor(i / COLS);
+    for (let dc = -1; dc <= 1; dc++) for (let dr = -1; dr <= 1; dr++) {
+      const c2 = col + dc, r2 = row + dr;
+      if (c2 < 0 || c2 >= COLS || r2 < 0 || r2 >= w.rows) continue;
+      const j = r2 * COLS + c2;
+      if (j !== i && w.plots[j]) targets.push(j);
+    }
+  }
+  let any = false;
+  for (const j of targets) {
+    const p = w.plots[j];
+    if (!p || !p.crop) continue;
+    p.moisture = 100; p.wilt = 0; any = true;
+    const xy = plotXY(w, j);
+    for (let k = 0; k < 6; k++) w.particles.push({ x: xy.x + 14 + w.rng() * 92, y: xy.y + 6, vx: (w.rng() - 0.5) * 20, vy: 90 + w.rng() * 60, t: 0, life: 0.5, col: '#5fb2ef', r: 2.5 });
+  }
+  if (any) { w.stats.watered++; addXp(w, 1); AudioSys.water(); }
+  else { say(w, 'Nothing to water there, plant a seed first'); }
+  return any;
+}
+function fertilizeAt(w, i) {
+  const p = w.plots[i];
+  if (w.fertilizer <= 0) { say(w, 'No fertilizer left, buy some in the shop'); AudioSys.error(); return false; }
+  if (!p || !p.crop || p.growth >= 1) { say(w, 'Fertilizer only helps a growing crop'); AudioSys.error(); return false; }
+  w.fertilizer--; p.growth = Math.min(1, p.growth + 0.4);
+  const xy = plotXY(w, i);
+  burst(w, xy.x + GARDEN.plotW / 2, xy.y + GARDEN.plotH / 2, '#9be15d', 12, 50);
+  floater(w, xy.x + 60, xy.y + 10, '+40% growth', '#9be15d');
+  AudioSys.harvest();
+  return true;
+}
+function harvestAt(w, i) {
+  const p = w.plots[i];
+  if (!p || !p.crop || p.growth < 1) return false;
+  const key = p.crop, c = CROPS[key];
+  w.coins += c.sell; w.earned += c.sell;
+  w.harvested[key]++; w.stats.harvested++;
+  addXp(w, 5);
+  const xy = plotXY(w, i);
+  burst(w, xy.x + GARDEN.plotW / 2, xy.y + GARDEN.plotH / 2, c.col, 14, 80);
+  floater(w, xy.x + 60, xy.y + 8, '+' + c.sell + 'c', '#ffd94a');
+  p.crop = null; p.growth = 0; p.moisture = 0; p.wilt = 0; p.pest = null;
+  AudioSys.harvest(); AudioSys.coin();
+  return true;
+}
+function shovelAt(w, i) {
+  const p = w.plots[i];
+  if (!p || !p.crop) return false;
+  if (p.growth >= 1) { harvestAt(w, i); return true; }
+  p.crop = null; p.growth = 0; p.moisture = 0; p.wilt = 0; p.pest = null;
+  AudioSys.click();
+  return true;
+}
+function squashAt(w, i) {
+  const p = w.plots[i];
+  if (!p || !p.pest) return false;
+  p.pest = null; w.stats.squashed++; addXp(w, 3);
+  const xy = plotXY(w, i);
+  burst(w, xy.x + GARDEN.plotW / 2, xy.y + 30, '#7a4a21', 10, 70);
+  floater(w, xy.x + 60, xy.y + 20, 'Squashed! +3 XP', '#ffb347');
+  AudioSys.squash();
+  return true;
+}
+function buyUpgrade(w, key) {
+  const u = UPGRADES[key];
+  const owned = key === 'fert' ? 0 : w.up[key];
+  if (owned >= u.max) { say(w, u.name + ' is maxed out'); AudioSys.error(); return false; }
+  if (w.coins < u.cost) { say(w, 'Not enough coins for ' + u.name + ' (' + u.cost + 'c)'); AudioSys.error(); return false; }
+  w.coins -= u.cost;
+  if (key === 'fert') { w.fertilizer += 3; }
+  else if (key === 'bed') {
+    w.up.bed++; w.rows++;
+    for (let i = 0; i < COLS; i++) w.plots.push(newPlot());
+  } else w.up[key]++;
+  toast(w, 'Bought: ' + u.name);
+  AudioSys.coin();
+  return true;
+}
+function applyTool(w, i) {
+  const p = w.plots[i];
+  if (!p) return;
+  if (p.pest) { squashAt(w, i); return; }   // pests first, whatever the tool
+  if (w.tool === 'can') waterPlots(w, i);
+  else if (w.tool === 'fert') fertilizeAt(w, i);
+  else if (w.tool === 'shovel') shovelAt(w, i);
+  else plantAt(w, i); // tool is a seed key
+}
+
+// ---------------------------------------------------------------- simulation
+function stepWorld(w, dt) {
+  w.time += dt;
+  w.yearTime += dt;
+  // Season / day clock.
+  const totalDays = Math.floor(w.yearTime / DAY_LEN);
+  w.seasonIdx = Math.min(3, Math.floor(totalDays / DAYS_PER_SEASON));
+  w.day = (totalDays % DAYS_PER_SEASON) + 1;
+  const prevSeason = w._seasonShown;
+  if (prevSeason === undefined) w._seasonShown = w.seasonIdx;
+  else if (prevSeason !== w.seasonIdx) {
+    w._seasonShown = w.seasonIdx;
+    toast(w, SEASONS[w.seasonIdx].name + ' has arrived. ' + SEASONS[w.seasonIdx].mult);
+    AudioSys.season();
+  }
+  // Year end: win or lose.
+  if (w.yearTime >= YEAR_LEN && !w.over) {
+    w.over = true;
+    w.won = w.earned >= GOAL_EARNED;
+    w.screen = 'over';
+    if (w.won) { AudioSys.levelup(); }
+    return;
+  }
+  const seasonName = SEASONS[w.seasonIdx].name.toLowerCase();
+  for (const p of w.plots) {
+    if (!p.crop) continue;
+    // Soil dries out; summer dries fastest, winter slowest.
+    const dryRate = seasonName === 'summer' ? 7 : seasonName === 'winter' ? 2.5 : 4.5;
+    p.moisture = Math.max(0, p.moisture - dryRate * dt);
+    if (p.growth < 1) {
+      if (p.moisture > 20) {
+        p.growth = Math.min(1, p.growth + (dt / CROPS[p.crop].grow) * seasonMult(w, p.crop));
+        p.wilt = 0;
+      } else {
+        p.wilt += dt;
+        if (p.wilt > 12) { // withered away
+          p.crop = null; p.growth = 0; p.moisture = 0; p.wilt = 0; p.pest = null;
+          w.stats.lost++;
+          say(w, 'A crop withered from thirst. Water sooner next time!');
+        }
+      }
+    }
+    // Pests nibble growth.
+    if (p.pest) {
+      p.pest.t += dt;
+      p.growth = Math.max(0, p.growth - 0.03 * dt);
+      if (p.pest.t > 14) { p.crop = null; p.growth = 0; p.moisture = 0; p.wilt = 0; p.pest = null; w.stats.lost++; say(w, 'Aphids ate a whole crop! Click bugs to squash them.'); }
+    }
+  }
+  // Pest spawns: more in summer, none in winter, fewer with a scarecrow.
+  w.pestTimer -= dt;
+  if (w.pestTimer <= 0) {
+    w.pestTimer = (w.up.scare ? 18 : 9) + w.rng() * 6;
+    if (seasonName !== 'winter' && w.rng() < (seasonName === 'summer' ? 0.9 : 0.65)) {
+      const candidates = [];
+      w.plots.forEach((p, i) => { if (p.crop && p.growth > 0.25 && p.growth < 1 && !p.pest) candidates.push(i); });
+      if (candidates.length) {
+        const i = candidates[Math.floor(w.rng() * candidates.length)];
+        w.plots[i].pest = { t: 0, x: 20 + w.rng() * 80, y: 20 + w.rng() * 40 };
+      }
+    }
+  }
+  // Particles / floaters / toasts age.
+  for (const pt of w.particles) { pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 140 * dt; }
+  w.particles = w.particles.filter((pt) => pt.t < pt.life);
+  for (const f of w.floaters) { f.t += dt; f.y -= 26 * dt; }
+  w.floaters = w.floaters.filter((f) => f.t < 1.2);
+  for (const t of w.toasts) t.t += dt;
+  w.toasts = w.toasts.filter((t) => t.t < 4);
+  if (w.msgT > 0) { w.msgT -= dt; if (w.msgT <= 0) w.msg = ''; }
+  if (w.shake > 0) w.shake -= dt;
+  // Clouds drift.
+  if (!w.clouds.length) for (let i = 0; i < 4; i++) w.clouds.push({ x: w.rng() * W, y: 30 + w.rng() * 90, s: 0.7 + w.rng() * 0.7, v: 6 + w.rng() * 8 });
+  for (const c of w.clouds) { c.x += c.v * dt; if (c.x > W + 120) { c.x = -120; c.y = 30 + w.rng() * 90; } }
+}
+
+// ---------------------------------------------------------------- autopilot
+// A simple gardener bot: buys the best seed it can afford, plants empty
+// beds, waters anything thirsty, harvests ripe crops and squashes pests.
+// Used to stage the screenshot scenes and to sanity-check the economy.
+function autopilot(w, dt) {
+  // Harvest ripe crops first (frees beds and pays).
+  for (let i = 0; i < w.plots.length; i++) {
+    const p = w.plots[i];
+    if (p.crop && p.growth >= 1) harvestAt(w, i);
+    if (p.pest) squashAt(w, i);
+  }
+  // Water thirsty crops.
+  for (let i = 0; i < w.plots.length; i++) {
+    const p = w.plots[i];
+    if (p.crop && p.growth < 1 && p.moisture < 55) waterPlots(w, i);
+  }
+  // Plant every empty bed: seeds ranked by profit per second, first one
+  // the gardener can actually afford (owning it or buying it). Falling
+  // back to a cheap seed beats leaving a bed empty while saving up.
+  if (!w._noPlant) {
+    const ranked = CROP_KEYS
+      .filter((key) => w.level >= CROPS[key].unlock)
+      .map((key) => ({ key, rate: (CROPS[key].sell - CROPS[key].cost) / (CROPS[key].grow / seasonMult(w, key)) }))
+      .sort((a, b) => b.rate - a.rate);
+    for (let i = 0; i < w.plots.length; i++) {
+      if (w.plots[i].crop) continue;
+      let planted = false;
+      for (const cand of ranked) {
+        if (w.seeds[cand.key] > 0 || w.coins >= CROPS[cand.key].cost) {
+          if (w.seeds[cand.key] <= 0) buySeed(w, cand.key);
+          w.selectedSeed = cand.key; w.tool = cand.key;
+          planted = plantAt(w, i);
+          if (planted) break;
+        }
+      }
+      if (!planted) break; // broke: nothing affordable right now
+    }
+  }
+  // Upgrades only with a comfortable cushion, after the beds are full.
+  if (w.coins >= 200 && w.up.bed < 2) buyUpgrade(w, 'bed');
+  else if (w.coins >= 200 && !w.up.scare) buyUpgrade(w, 'scare');
+  else if (w.coins >= 200 && !w.up.can) buyUpgrade(w, 'can');
+  // Prefer the watering can as the resting tool (shows it in hand).
+  w.tool = 'can';
+}
+
+// ---------------------------------------------------------------- rendering
+let HITS = []; // rebuilt every frame: {x,y,w,h,action,arg}
+function rr(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function circle(ctx, x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+function leaf(ctx, x, y, len, ang, col) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.ellipse(len / 2, 0, len / 2, len / 4.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBackground(ctx, w) {
+  const s = seasonOf(w);
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, s.sky[0]); g.addColorStop(0.55, s.sky[1]); g.addColorStop(1, '#e8f0d8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Sun (or pale winter sun) + clouds.
+  const sunX = 1120, sunY = 62;
+  ctx.fillStyle = w.seasonIdx === 3 ? '#f4ead2' : '#ffd94a';
+  circle(ctx, sunX, sunY, 30);
+  ctx.fillStyle = 'rgba(255,217,74,0.25)'; circle(ctx, sunX, sunY, 44);
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  for (const c of w.clouds) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 46 * c.s, 16 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x + 30 * c.s, c.y + 4, 34 * c.s, 13 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x - 32 * c.s, c.y + 5, 30 * c.s, 12 * c.s, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Rolling hills and grass.
+  ctx.fillStyle = s.hill;
+  ctx.beginPath(); ctx.moveTo(0, 470); ctx.quadraticCurveTo(320, 400, 640, 460); ctx.quadraticCurveTo(960, 520, 1280, 450); ctx.lineTo(1280, 720); ctx.lineTo(0, 720); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#69a84f';
+  ctx.fillRect(0, 540, W, 180);
+  ctx.fillStyle = 'rgba(0,0,0,0.06)';
+  for (let x = 0; x < W; x += 46) ctx.fillRect(x, 540, 22, 180);
+}
+
+function drawCrop(ctx, w, cx, baseY, key, growth, wilted, t) {
+  const c = CROPS[key];
+  const stage = growth < 0.15 ? 0 : growth < 0.4 ? 1 : growth < 0.75 ? 2 : 3;
+  const ready = growth >= 1;
+  const sway = Math.sin(t * 1.6 + cx * 0.05) * (wilted ? 0 : 2);
+  const droop = wilted ? 0.5 : 0;
+  const leafCol = wilted ? '#8a9a6a' : (w.seasonIdx === 2 ? '#c07f2e' : '#4c9a3d');
+  ctx.save();
+  ctx.translate(cx + sway, baseY);
+  if (key === 'carrot') {
+    // Leafy top, orange shoulders poking out of the soil.
+    ctx.fillStyle = '#e86a2c';
+    ctx.beginPath(); ctx.ellipse(-8, -2, 9, 6, 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(9, -2, 9, 6, -0.2, 0, Math.PI * 2); ctx.fill();
+    const h = 14 + stage * 10;
+    ctx.strokeStyle = leafCol; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, -4); ctx.quadraticCurveTo(-8 - droop * 10, -10 - h / 2, -14, -8 - h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, -4); ctx.quadraticCurveTo(2, -12 - h / 2, 0, -10 - h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, -4); ctx.quadraticCurveTo(10 + droop * 10, -10 - h / 2, 15, -8 - h); ctx.stroke();
+  } else if (key === 'tomato') {
+    const h = 16 + stage * 12;
+    ctx.strokeStyle = '#3d7a2e'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(4, -h / 2, 0, -h); ctx.stroke();
+    leaf(ctx, 0, -h * 0.45, 22, -0.5 - droop, leafCol);
+    leaf(ctx, 0, -h * 0.6, 22, Math.PI + 0.5 + droop, leafCol);
+    if (stage >= 2) {
+      ctx.fillStyle = stage >= 3 ? '#d9382b' : '#7ab648';
+      circle(ctx, -10, -h * 0.55, 7); circle(ctx, 11, -h * 0.7, 7); circle(ctx, 0, -h * 0.85, 7);
+      ctx.fillStyle = 'rgba(255,255,255,0.35)'; circle(ctx, -12, -h * 0.55 - 2, 2); circle(ctx, 9, -h * 0.7 - 2, 2);
+    }
+  } else if (key === 'sunflower') {
+    const h = 26 + stage * 26;
+    ctx.strokeStyle = '#3d7a2e'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(6, -h / 2, 2, -h); ctx.stroke();
+    leaf(ctx, 0, -h * 0.4, 24, -0.6 - droop, leafCol);
+    leaf(ctx, 0, -h * 0.55, 24, Math.PI + 0.6 + droop, leafCol);
+    if (stage >= 2) {
+      const hr = stage >= 3 ? 13 : 8;
+      ctx.fillStyle = '#f2b705'; circle(ctx, 2, -h - 6, hr + 4);
+      ctx.fillStyle = '#6b4423'; circle(ctx, 2, -h - 6, hr - 2);
+      ctx.fillStyle = '#8a5a2b';
+      for (let i = 0; i < 5; i++) { const a = i * 1.26; circle(ctx, 2 + Math.cos(a) * 4, -h - 6 + Math.sin(a) * 4, 1.6); }
+    }
+  } else if (key === 'pumpkin') {
+    const h = 10 + stage * 8;
+    ctx.strokeStyle = '#3d7a2e'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(-16, -6, -26, -h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(16, -6, 26, -h); ctx.stroke();
+    leaf(ctx, -14, -h * 0.5, 20, -0.7 - droop, leafCol);
+    leaf(ctx, 14, -h * 0.5, 20, Math.PI + 0.7 + droop, leafCol);
+    if (stage >= 2) {
+      const r = stage >= 3 ? 17 : 11;
+      ctx.fillStyle = '#e8821e';
+      ctx.beginPath(); ctx.ellipse(0, -r * 0.55, r, r * 0.8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#b35c0e'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(0, -r * 0.55, r * 0.45, r * 0.8, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, -r * 1.3); ctx.quadraticCurveTo(3, -r * 1.6, 0, -r * 1.75); ctx.stroke();
+    }
+  } else if (key === 'strawberry') {
+    const h = 12 + stage * 10;
+    leaf(ctx, 0, -h * 0.3, 26, -0.4 - droop, leafCol);
+    leaf(ctx, 0, -h * 0.3, 26, Math.PI + 0.4 + droop, leafCol);
+    leaf(ctx, 0, -h * 0.5, 24, -1.2 - droop, leafCol);
+    leaf(ctx, 0, -h * 0.5, 24, Math.PI + 1.2 + droop, leafCol);
+    if (stage >= 2) {
+      ctx.fillStyle = stage >= 3 ? '#e83e6b' : '#e8a0b4';
+      circle(ctx, -11, -4, 5.5); circle(ctx, 10, -6, 5.5); circle(ctx, 0, -10, 5.5);
+      ctx.fillStyle = '#fff'; circle(ctx, -12, -6, 1.2); circle(ctx, 9, -8, 1.2);
+    }
+  } else { // moonmelon
+    const h = 12 + stage * 10;
+    ctx.strokeStyle = '#2f7d6e'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(-10, -h, -18, -h - 4); ctx.stroke();
+    leaf(ctx, -8, -h * 0.6, 20, -0.6 - droop, '#59b8a6');
+    if (stage >= 2) {
+      const r = stage >= 3 ? 14 : 9;
+      if (ready) { ctx.fillStyle = 'rgba(120,220,200,0.35)'; circle(ctx, 4, -r * 0.6, r + 7); }
+      ctx.fillStyle = '#59b8a6';
+      ctx.beginPath(); ctx.ellipse(4, -r * 0.6, r, r * 0.85, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#2f7d6e'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.ellipse(4, -r * 0.6, r * 0.5, r * 0.85, 0, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  ctx.restore();
+  if (ready) {
+    // Pulsing golden ring + sparkle: this crop is ready to harvest.
+    const pulse = 0.5 + 0.5 * Math.sin(t * 4 + cx);
+    ctx.strokeStyle = 'rgba(255,217,74,' + (0.5 + 0.5 * pulse) + ')';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(cx, baseY - 26, 34 + pulse * 4, 26 + pulse * 3, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    const sx = cx + 26, sy = baseY - 52 + Math.sin(t * 3) * 3;
+    ctx.beginPath(); ctx.moveTo(sx, sy - 5); ctx.lineTo(sx + 2, sy); ctx.lineTo(sx, sy + 5); ctx.lineTo(sx - 2, sy); ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawPlot(ctx, w, i) {
+  const p = w.plots[i];
+  const xy = plotXY(w, i);
+  const ph = plotH(w);
+  const cx = xy.x + GARDEN.plotW / 2;
+  const hovered = w.hover && w.hover.kind === 'plot' && w.hover.arg === i;
+  // Soil: dark when moist, pale when dry.
+  const moist = p.crop ? p.moisture : 0;
+  const soilCol = p.crop ? (moist > 20 ? '#5d4126' : '#a08050') : '#7a5c38';
+  ctx.fillStyle = soilCol;
+  rr(ctx, xy.x, xy.y, GARDEN.plotW, ph, 10); ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth = 2;
+  rr(ctx, xy.x, xy.y, GARDEN.plotW, ph, 10); ctx.stroke();
+  // Furrows.
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)'; ctx.lineWidth = 3;
+  for (let f = 1; f <= 3; f++) {
+    ctx.beginPath(); ctx.moveTo(xy.x + 10, xy.y + f * (ph / 4)); ctx.lineTo(xy.x + GARDEN.plotW - 10, xy.y + f * (ph / 4)); ctx.stroke();
+  }
+  if (p.crop) {
+    const wilted = p.wilt > 0;
+    drawCrop(ctx, w, cx, xy.y + ph - 12, p.crop, p.growth, wilted, w.time);
+    // Growth bar.
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    rr(ctx, xy.x + 14, xy.y + ph - 10, GARDEN.plotW - 28, 6, 3); ctx.fill();
+    ctx.fillStyle = p.growth >= 1 ? '#ffd94a' : '#7ed957';
+    rr(ctx, xy.x + 14, xy.y + ph - 10, (GARDEN.plotW - 28) * p.growth, 6, 3); ctx.fill();
+    // Dry-soil warning droplet.
+    if (p.growth < 1 && moist <= 20) {
+      ctx.fillStyle = '#5fb2ef';
+      ctx.beginPath(); ctx.moveTo(xy.x + GARDEN.plotW - 16, xy.y + 8); ctx.quadraticCurveTo(xy.x + GARDEN.plotW - 8, xy.y + 20, xy.x + GARDEN.plotW - 16, xy.y + 22); ctx.quadraticCurveTo(xy.x + GARDEN.plotW - 24, xy.y + 20, xy.x + GARDEN.plotW - 16, xy.y + 8); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('!', xy.x + GARDEN.plotW - 16, xy.y + 19);
+    }
+    // Wilt warning.
+    if (wilted) {
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(217,56,43,0.95)';
+      circle(ctx, xy.x + 16, xy.y + 14, 9);
+      ctx.fillStyle = '#fff'; ctx.fillText('!', xy.x + 16, xy.y + 19);
+    }
+    // Pest: a munching aphid.
+    if (p.pest) {
+      const px = xy.x + p.pest.x, py = xy.y + p.pest.y + Math.sin(w.time * 6 + i) * 2;
+      ctx.fillStyle = '#7a4a21';
+      ctx.beginPath(); ctx.ellipse(px, py, 9, 6, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#5d3615'; ctx.lineWidth = 1.5;
+      for (let l = 0; l < 3; l++) {
+        ctx.beginPath(); ctx.moveTo(px - 4 + l * 4, py + 4); ctx.lineTo(px - 6 + l * 4, py + 10); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(px - 4 + l * 4, py - 4); ctx.lineTo(px - 6 + l * 4, py - 10); ctx.stroke();
+      }
+      ctx.fillStyle = '#d9382b';
+      circle(ctx, px + 4, py - 14, 8);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('!', px + 4, py - 10);
+    }
+  } else {
+    // Empty bed: faint trowel hint.
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.font = '13px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('empty bed', cx, xy.y + ph / 2 + 4);
+  }
+  if (hovered) {
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3;
+    rr(ctx, xy.x - 2, xy.y - 2, GARDEN.plotW + 4, ph + 4, 12); ctx.stroke();
+  }
+}
+
+function drawGardener(ctx, w) {
+  const gx = 62, gy = 445, t = w.time;
+  const bob = Math.sin(t * 2) * 1.5;
+  ctx.save(); ctx.translate(gx, gy + bob);
+  // Shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath(); ctx.ellipse(0, 84, 34, 8, 0, 0, Math.PI * 2); ctx.fill();
+  // Legs + boots.
+  ctx.fillStyle = '#4a6b8a';
+  ctx.fillRect(-14, 52, 12, 28); ctx.fillRect(4, 52, 12, 28);
+  ctx.fillStyle = '#5d4126';
+  ctx.fillRect(-16, 76, 16, 8); ctx.fillRect(2, 76, 16, 8);
+  // Body: green apron over shirt.
+  ctx.fillStyle = '#e8b64c'; ctx.fillRect(-18, 18, 36, 36);
+  ctx.fillStyle = '#4c9a3d'; ctx.fillRect(-18, 30, 36, 26);
+  ctx.fillStyle = '#3d7a2e'; ctx.fillRect(-18, 30, 36, 5);
+  // Arms: right arm holds the watering can.
+  ctx.strokeStyle = '#e8b64c'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-16, 26); ctx.lineTo(-30, 44); ctx.stroke();
+  const canTilt = w.tool === 'can' ? -0.35 : -0.1;
+  ctx.save(); ctx.translate(26, 46); ctx.rotate(canTilt);
+  ctx.beginPath(); ctx.moveTo(-4, -6); ctx.lineTo(6, -6); ctx.stroke();
+  // The watering can, in hand.
+  ctx.fillStyle = '#5fb2ef';
+  rr(ctx, -16, -12, 30, 22, 5); ctx.fill();
+  ctx.strokeStyle = '#3d7a9e'; ctx.lineWidth = 2.5;
+  rr(ctx, -16, -12, 30, 22, 5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(14, -6); ctx.lineTo(30, 2); ctx.lineTo(30, 6); ctx.lineTo(14, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffd94a'; circle(ctx, 31, 5, 3);
+  ctx.strokeStyle = '#3d7a9e'; ctx.beginPath(); ctx.arc(-2, -12, 9, Math.PI, 0); ctx.stroke();
+  ctx.restore();
+  // Head + straw hat.
+  ctx.fillStyle = '#f2c89b'; circle(ctx, 0, 6, 15);
+  ctx.fillStyle = '#3d2b1f'; circle(ctx, -5, 4, 2); circle(ctx, 5, 4, 2);
+  ctx.strokeStyle = '#b34a16'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(0, 10, 5, 0.2, Math.PI - 0.2); ctx.stroke();
+  ctx.fillStyle = '#e8c96a';
+  ctx.beginPath(); ctx.ellipse(0, -4, 26, 7, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(0, -8, 14, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#c0392b'; ctx.fillRect(-14, -6, 28, 3);
+  ctx.restore();
+  // Name tag.
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('Mira the gardener', gx, gy + 104);
+  ctx.fillStyle = '#5a4632';
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillText(w.tool === 'can' ? 'can in hand, ready!' : 'pick a tool below', gx, gy + 120);
+}
+
+// ---------------------------------------------------------------- HUD
+function drawTopBar(ctx, w) {
+  ctx.fillStyle = 'rgba(30,42,26,0.92)';
+  ctx.fillRect(0, 0, W, 96);
+  ctx.fillStyle = '#f7f1e3';
+  ctx.font = 'bold 30px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText('Bloom Acres', 20, 38);
+  ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = '#cfe3b8';
+  ctx.fillText('Grow. Water. Harvest. Win the festival.', 20, 60);
+  // Level + XP.
+  ctx.fillStyle = '#e8b64c';
+  rr(ctx, 20, 68, 190, 18, 9); ctx.fill();
+  ctx.fillStyle = '#3d2b1f'; ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'left';
+  const maxed = w.level >= LEVEL_XP.length;
+  const xpInto = w.xp - LEVEL_XP[w.level - 1];
+  const xpNeed = (LEVEL_XP[w.level] ?? w.xp + 1) - LEVEL_XP[w.level - 1];
+  ctx.fillText(maxed ? 'Level ' + w.level + ' MAX' : 'Level ' + w.level + '  ' + fmt(xpInto) + '/' + fmt(Math.max(1, xpNeed)) + ' XP', 26, 81);
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  rr(ctx, 214, 70, 60, 14, 7); ctx.fill();
+  ctx.fillStyle = '#7ed957';
+  rr(ctx, 214, 70, 60 * clamp(maxed ? 1 : xpInto / Math.max(1, xpNeed), 0, 1), 14, 7); ctx.fill();
+  // Season calendar, centre.
+  const calX = 430, calY = 12;
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  rr(ctx, calX - 10, calY - 2, 430, 74, 12); ctx.fill();
+  ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('SEASON CALENDAR', calX + 205, calY + 12);
+  const icons = ['✿', '☀', '🍂', '❄'];
+  SEASONS.forEach((s, i) => {
+    const x = calX + i * 104, cur = i === w.seasonIdx;
+    ctx.fillStyle = cur ? '#ffd94a' : 'rgba(255,255,255,0.16)';
+    rr(ctx, x, calY + 20, 96, 26, 8); ctx.fill();
+    ctx.fillStyle = cur ? '#3d2b1f' : '#e8eef4';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.fillText(icons[i] + ' ' + s.name, x + 48, calY + 38);
+  });
+  // Day dots + season progress.
+  const seasonT = ((w.yearTime % SEASON_LEN) / SEASON_LEN);
+  ctx.fillStyle = '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('Day ' + w.day + ' of ' + DAYS_PER_SEASON + '  •  ' + seasonOf(w).mult, calX + 205, calY + 62);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  rr(ctx, calX, calY + 68, 410, 0, 0); ctx.fill();
+  // Coins + goal, right.
+  ctx.fillStyle = '#ffd94a'; circle(ctx, 905, 34, 16);
+  ctx.fillStyle = '#b8860b'; ctx.font = 'bold 15px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('c', 905, 39);
+  ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 26px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(fmt(w.coins), 928, 43);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#cfe3b8';
+  ctx.fillText('coins', 928, 62);
+  ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillText('Harvest Festival ' + fmt(w.earned) + '/' + GOAL_EARNED, 1010, 30);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  rr(ctx, 1010, 38, 240, 12, 6); ctx.fill();
+  ctx.fillStyle = '#ff8fb0';
+  rr(ctx, 1010, 38, 240 * clamp(w.earned / GOAL_EARNED, 0, 1), 12, 6); ctx.fill();
+  ctx.fillStyle = '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+  const left = Math.max(0, YEAR_LEN - w.yearTime);
+  ctx.fillText('Winter ends in ' + fmt(left) + 's — earn ' + fmt(Math.max(0, GOAL_EARNED - w.earned)) + ' more', 1010, 68);
+}
+
+function drawPanel(ctx, w) {
+  const px = PANEL.x, py = PANEL.y, pw = PANEL.w;
+  ctx.fillStyle = 'rgba(30,42,26,0.92)';
+  rr(ctx, px, py, pw, PANEL.h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1.5;
+  rr(ctx, px, py, pw, PANEL.h, 14); ctx.stroke();
+  let y = py + 10;
+  // Seed shop.
+  ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 14px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SEED SHOP — click a row to plant it', px + 14, y + 10);
+  y += 26;
+  CROP_KEYS.forEach((key) => {
+    const c = CROPS[key];
+    const locked = w.level < c.unlock;
+    const selected = w.tool === key;
+    const rh = 34;
+    ctx.textAlign = 'left'; // the price below sets 'right'; reset every row
+    if (selected) { ctx.fillStyle = 'rgba(255,217,74,0.22)'; rr(ctx, px + 8, y - 2, pw - 16, rh, 8); ctx.fill(); }
+    ctx.fillStyle = c.col; circle(ctx, px + 24, y + 14, 8);
+    ctx.fillStyle = locked ? '#8b93a3' : '#f7f1e3';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.fillText(c.name + (locked ? '  (Lv ' + c.unlock + ')' : ''), px + 38, y + 18);
+    ctx.fillStyle = '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(c.blurb, px + 38, y + 31);
+    ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(c.cost + 'c', px + pw - 92, y + 14);
+    ctx.fillStyle = '#e8eef4'; ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText('own x' + w.seeds[key], px + pw - 92, y + 30);
+    // BUY button.
+    const bx = px + pw - 78, by = y + 2, bw = 64, bh = 26;
+    ctx.fillStyle = locked ? '#555' : (w.hover && w.hover.kind === 'buy' && w.hover.arg === key ? '#ffb347' : '#e8b64c');
+    rr(ctx, bx, by, bw, bh, 7); ctx.fill();
+    ctx.fillStyle = '#3d2b1f'; ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(locked ? 'LOCKED' : 'BUY', bx + bw / 2, by + 18);
+    HITS.push({ x: bx, y: by, w: bw, h: bh, action: 'buy', arg: key });
+    if (!locked) HITS.push({ x: px + 8, y: y - 2, w: pw - 100, h: rh, action: 'selectSeed', arg: key });
+    y += rh + 2;
+  });
+  // Harvest inventory, wrapped to two lines so long counts never clip.
+  y += 6;
+  ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 14px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('HARVEST BASKET', px + 14, y + 8);
+  y += 22;
+  const harvestedKeys = CROP_KEYS.filter((key) => w.harvested[key] > 0);
+  ctx.fillStyle = '#e8eef4'; ctx.font = '13px system-ui, sans-serif';
+  if (!harvestedKeys.length) ctx.fillText('Nothing harvested yet — ripe crops glow gold.', px + 14, y + 8);
+  else {
+    const half = Math.ceil(harvestedKeys.length / 2);
+    const line1 = harvestedKeys.slice(0, half).map((key) => CROPS[key].name + ' x' + w.harvested[key]).join('   ');
+    const line2 = harvestedKeys.slice(half).map((key) => CROPS[key].name + ' x' + w.harvested[key]).join('   ');
+    ctx.fillText(line1, px + 14, y + 8);
+    if (line2) ctx.fillText(line2, px + 14, y + 26);
+  }
+  y += harvestedKeys.length > 3 ? 42 : 24;
+  ctx.fillStyle = '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('Total earned: ' + fmt(w.earned) + 'c   •   Planted: ' + w.stats.planted + '   •   Squashed: ' + w.stats.squashed, px + 14, y + 8);
+  y += 26;
+  // Upgrades.
+  ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.fillText('UPGRADES', px + 14, y + 8);
+  y += 22;
+  Object.keys(UPGRADES).forEach((key) => {
+    const u = UPGRADES[key];
+    const owned = key === 'fert' ? w.fertilizer : w.up[key];
+    const maxed = key !== 'fert' && owned >= u.max;
+    const bh = 30;
+    ctx.fillStyle = maxed ? '#555' : (w.hover && w.hover.kind === 'upgrade' && w.hover.arg === key ? '#ffb347' : '#e8b64c');
+    rr(ctx, px + 14, y, pw - 28, bh, 8); ctx.fill();
+    ctx.fillStyle = '#3d2b1f'; ctx.font = 'bold 13px system-ui, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(u.name + ' — ' + u.blurb, px + 24, y + 19);
+    ctx.textAlign = 'right';
+    ctx.fillText(maxed ? 'MAX' : (key === 'fert' ? 'x' + owned + '  •  ' + u.cost + 'c' : owned + '/' + u.max + '  •  ' + u.cost + 'c'), px + pw - 26, y + 19);
+    ctx.textAlign = 'left';
+    if (!maxed) HITS.push({ x: px + 14, y, w: pw - 28, h: bh, action: 'upgrade', arg: key });
+    y += bh + 6;
+  });
+  // Season tip (only when it still fits inside the panel).
+  if (y + 14 <= py + PANEL.h - 4) {
+    ctx.fillStyle = '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText('Tip: ' + seasonOf(w).mult + '.', px + 14, y + 14);
+  }
+}
+
+function drawDock(ctx, w) {
+  const dx = DOCK.x, dy = DOCK.y, dw = DOCK.w;
+  ctx.fillStyle = 'rgba(30,42,26,0.92)';
+  rr(ctx, dx, dy, dw, DOCK.h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1.5;
+  rr(ctx, dx, dy, dw, DOCK.h, 14); ctx.stroke();
+  const tools = [
+    { id: 'can', label: 'Watering can', key: 'W', sub: w.up.can ? 'waters 3x3' : 'water the soil' },
+    { id: 'fert', label: 'Fertilizer', key: 'F', sub: 'x' + w.fertilizer + ' left' },
+    { id: 'shovel', label: 'Shovel', key: 'X', sub: 'clear a bed' },
+  ];
+  let x = dx + 12;
+  tools.forEach((t) => {
+    const sel = w.tool === t.id;
+    ctx.fillStyle = sel ? '#ffd94a' : 'rgba(255,255,255,0.14)';
+    rr(ctx, x, dy + 12, 150, 56, 10); ctx.fill();
+    if (sel) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; rr(ctx, x, dy + 12, 150, 56, 10); ctx.stroke(); }
+    ctx.fillStyle = sel ? '#3d2b1f' : '#f7f1e3'; ctx.font = 'bold 14px system-ui, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(t.label, x + 12, dy + 34);
+    ctx.fillStyle = sel ? '#6b5320' : '#cfe3b8'; ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(t.sub + '  [' + t.key + ']', x + 12, dy + 54);
+    HITS.push({ x, y: dy + 12, w: 150, h: 56, action: 'tool', arg: t.id });
+    x += 162;
+  });
+  // Seed quick-pick: click a seed chip to plant it.
+  ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillText('Plant:', x + 4, dy + 34);
+  x += 56;
+  CROP_KEYS.forEach((key) => {
+    const c = CROPS[key];
+    const locked = w.level < c.unlock;
+    const sel = w.tool === key;
+    ctx.fillStyle = locked ? 'rgba(255,255,255,0.08)' : (sel ? '#ffd94a' : 'rgba(255,255,255,0.14)');
+    rr(ctx, x, dy + 12, 52, 56, 10); ctx.fill();
+    if (sel) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; rr(ctx, x, dy + 12, 52, 56, 10); ctx.stroke(); }
+    ctx.fillStyle = locked ? '#666' : c.col;
+    circle(ctx, x + 26, dy + 32, 9);
+    ctx.fillStyle = locked ? '#777' : '#f7f1e3'; ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('x' + w.seeds[key], x + 26, dy + 58);
+    ctx.textAlign = 'left';
+    if (!locked) HITS.push({ x, y: dy + 12, w: 52, h: 56, action: 'selectSeed', arg: key });
+    x += 58;
+  });
+  // Message line + pause / speed / sound buttons on the second row.
+  ctx.fillStyle = '#ffd94a'; ctx.font = 'italic 13px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(w.msg || 'Click a bed to use the tool. 1-6 seeds, W can, F fertilizer, X shovel, Space pause.', dx + 14, dy + 98);
+  // Pause / speed / sound buttons, right side of the second row.
+  const btns = [
+    { id: 'pause', label: w.screen === 'paused' ? '▶ Resume' : '❚❚ Pause' },
+    { id: 'speed', label: w.speed === 2 ? 'Speed 2x' : 'Speed 1x' },
+    { id: 'sound', label: AudioSys.muted ? '🔇 Muted' : '🔊 Sound' },
+  ];
+  let bx = dx + dw - 12;
+  btns.forEach((b) => {
+    const bw = 96;
+    bx -= bw;
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    rr(ctx, bx, dy + 78, bw - 8, 28, 8); ctx.fill();
+    ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 12px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(b.label, bx + (bw - 8) / 2, dy + 97);
+    ctx.textAlign = 'left';
+    HITS.push({ x: bx, y: dy + 78, w: bw - 8, h: 28, action: b.id });
+    bx -= 6;
+  });
+}
+
+function drawParticles(ctx, w) {
+  for (const pt of w.particles) {
+    ctx.globalAlpha = Math.max(0, 1 - pt.t / pt.life);
+    ctx.fillStyle = pt.col;
+    circle(ctx, pt.x, pt.y, pt.r);
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 15px system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (const f of w.floaters) {
+    ctx.globalAlpha = Math.max(0, 1 - f.t / 1.2);
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  // Toasts, top centre under the bar.
+  ctx.textAlign = 'center';
+  w.toasts.forEach((t, i) => {
+    ctx.globalAlpha = Math.max(0, Math.min(1, 4 - t.t));
+    ctx.fillStyle = 'rgba(30,42,26,0.9)';
+    const tw = ctx.measureText(t.text).width + 28;
+    rr(ctx, W / 2 - tw / 2, 106 + i * 30, tw, 24, 12); ctx.fill();
+    ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.fillText(t.text, W / 2, 106 + i * 30 + 17);
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ---------------------------------------------------------------- screens
+function drawTitle(ctx, w) {
+  ctx.fillStyle = 'rgba(20,30,18,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(247,241,227,0.96)';
+  rr(ctx, 290, 130, 700, 460, 20); ctx.fill();
+  ctx.strokeStyle = '#b03a2e'; ctx.lineWidth = 4;
+  rr(ctx, 290, 130, 700, 460, 20); ctx.stroke();
+  ctx.fillStyle = '#1e2a44'; ctx.font = 'bold 64px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText('Bloom Acres', 640, 220);
+  ctx.fillStyle = '#b03a2e'; ctx.font = 'italic 22px Georgia, serif';
+  ctx.fillText('Grow a garden, win the Harvest Festival', 640, 258);
+  ctx.fillStyle = '#3d2b1f'; ctx.font = '16px system-ui, sans-serif';
+  ctx.fillText('Plant seeds, keep the soil watered, squash the aphids,', 640, 310);
+  ctx.fillText('and harvest at the right moment. Earn ' + GOAL_EARNED + ' coins before', 640, 334);
+  ctx.fillText('Winter ends to take home the festival trophy.', 640, 358);
+  ctx.fillStyle = '#4c9a3d'; ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('Four seasons  •  Six crops  •  Pests, wilting & upgrades', 640, 396);
+  const pulse = 0.6 + 0.4 * Math.sin(w.time * 3);
+  ctx.fillStyle = 'rgba(76,154,61,' + pulse.toFixed(2) + ')';
+  rr(ctx, 520, 424, 240, 52, 12); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText('▶  Click to start', 640, 458);
+  ctx.fillStyle = '#6b5a44'; ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('Mouse: plant, water, harvest  •  1-6 seeds  •  W can  •  F fertilizer  •  X shovel  •  Space pause', 640, 508);
+  if (w.best > 0) {
+    ctx.fillStyle = '#b03a2e'; ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.fillText('Best harvest so far: ' + fmt(w.best) + ' coins earned', 640, 544);
+  }
+}
+
+function drawOver(ctx, w) {
+  ctx.fillStyle = 'rgba(20,30,18,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(247,241,227,0.97)';
+  rr(ctx, 330, 120, 620, 470, 20); ctx.fill();
+  ctx.strokeStyle = w.won ? '#e8b64c' : '#b03a2e'; ctx.lineWidth = 4;
+  rr(ctx, 330, 120, 620, 470, 20); ctx.stroke();
+  ctx.textAlign = 'center';
+  if (w.won) {
+    ctx.font = '64px Georgia, serif'; ctx.fillStyle = '#e8b64c';
+    ctx.fillText('🏆', 640, 200);
+    ctx.fillStyle = '#1e2a44'; ctx.font = 'bold 40px Georgia, serif';
+    ctx.fillText('Festival Champion!', 640, 252);
+    ctx.fillStyle = '#3d2b1f'; ctx.font = '17px system-ui, sans-serif';
+    ctx.fillText('Your garden fed the whole village. The trophy is yours,', 640, 292);
+    ctx.fillText('Mira — and the crowd is still cheering.', 640, 316);
+  } else {
+    ctx.font = '64px Georgia, serif'; ctx.fillStyle = '#8b93a3';
+    ctx.fillText('🥀', 640, 200);
+    ctx.fillStyle = '#1e2a44'; ctx.font = 'bold 38px Georgia, serif';
+    ctx.fillText('The festival passed…', 640, 252);
+    ctx.fillStyle = '#3d2b1f'; ctx.font = '17px system-ui, sans-serif';
+    ctx.fillText('Winter came before the basket was full. The soil', 640, 292);
+    ctx.fillText('remembers — plant earlier, water sooner, squash faster.', 640, 316);
+  }
+  ctx.fillStyle = '#3d2b1f'; ctx.font = 'bold 16px system-ui, sans-serif';
+  const rows = [
+    'Coins earned: ' + fmt(w.earned) + ' / ' + GOAL_EARNED,
+    'Crops harvested: ' + w.stats.harvested + '   •   Planted: ' + w.stats.planted,
+    'Pests squashed: ' + w.stats.squashed + '   •   Crops lost: ' + w.stats.lost,
+    'Level reached: ' + w.level,
+  ];
+  rows.forEach((r, i) => ctx.fillText(r, 640, 360 + i * 28));
+  const pulse = 0.6 + 0.4 * Math.sin(w.time * 3);
+  ctx.fillStyle = 'rgba(76,154,61,' + pulse.toFixed(2) + ')';
+  rr(ctx, 520, 500, 240, 52, 12); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.fillText('↻  Play again', 640, 534);
+}
+
+function drawPaused(ctx) {
+  ctx.fillStyle = 'rgba(20,30,18,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f7f1e3'; ctx.font = 'bold 44px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText('Paused', 640, 340);
+  ctx.font = '17px system-ui, sans-serif'; ctx.fillStyle = '#cfe3b8';
+  ctx.fillText('Press Space or click Resume to keep gardening.', 640, 380);
+}
+
+// ---------------------------------------------------------------- draw
+function draw(ctx, w) {
+  HITS = [];
+  drawBackground(ctx, w);
+  // Plot hit zones (pushed first so panel/dock hits win on overlap).
+  for (let i = 0; i < w.plots.length; i++) {
+    const xy = plotXY(w, i);
+    HITS.push({ x: xy.x, y: xy.y, w: GARDEN.plotW, h: plotH(w), action: 'plot', arg: i });
+  }
+  for (let i = 0; i < w.plots.length; i++) drawPlot(ctx, w, i);
+  drawGardener(ctx, w);
+  drawTopBar(ctx, w);
+  drawPanel(ctx, w);
+  drawDock(ctx, w);
+  drawParticles(ctx, w);
+  if (w.screen === 'title') drawTitle(ctx, w);
+  else if (w.screen === 'paused') drawPaused(ctx);
+  else if (w.screen === 'over') drawOver(ctx, w);
+}
+
+// ---------------------------------------------------------------- shots
+function demoGarden(w) {
+  // A fixed, pretty garden for the title screen: every growth stage visible.
+  const layout = [
+    ['carrot', 0.1], ['carrot', 0.35], ['tomato', 0.6], ['tomato', 0.95], ['sunflower', 0.5], ['sunflower', 1],
+    ['pumpkin', 0.3], ['pumpkin', 0.75], ['strawberry', 0.55], ['strawberry', 1], ['carrot', 0.85], ['tomato', 0.2],
+    ['sunflower', 0.15], ['carrot', 0.6], ['tomato', 1], ['pumpkin', 0.45], ['strawberry', 0.35], ['moonmelon', 0.5],
+    [null, 0], [null, 0], ['carrot', 0.9], ['tomato', 0.4], [null, 0], ['sunflower', 0.7],
+  ];
+  layout.forEach(([key, g], i) => {
+    const p = w.plots[i];
+    if (!key) return;
+    p.crop = key; p.growth = g; p.moisture = 30 + ((i * 37) % 70); p.wilt = 0; p.pest = null;
+  });
+  w.plots[3].pest = { t: 2, x: 60, y: 30 };
+  w.plots[14].moisture = 8; // one thirsty bed, droplet warning showing
+  w.coins = 125; w.earned = 320; w.xp = 55; w.level = 2;
+  w.seeds = { carrot: 3, tomato: 2, sunflower: 1, pumpkin: 0, strawberry: 0, moonmelon: 0 };
+  w.harvested = { carrot: 6, tomato: 4, sunflower: 2, pumpkin: 0, strawberry: 0, moonmelon: 0 };
+  w.fertilizer = 2;
+  w.yearTime = 2 * DAY_LEN + 6; w.time = 30; w.day = 3; w._seasonShown = 0;
+  w.tool = 'can';
+}
+
+function stageShot(name, w) {
+  // Fresh world, then play it forward deterministically from seed 1.
+  const fresh = createWorld(1);
+  Object.keys(fresh).forEach((k) => { w[k] = fresh[k]; });
+  w._seasonShown = 0;
+  w.clouds = [];
+  if (name === 'start') {
+    demoGarden(w);
+    w.screen = 'title';
+    return 'title';
+  }
+  const seconds = name === 'end' ? YEAR_LEN : name === 'harvest' ? 100 : 70;
+  w.screen = 'play';
+  for (let s = 0; s < seconds / STEP; s++) {
+    autopilot(w, STEP);
+    stepWorld(w, STEP);
+    if (w.over) break;
+  }
+  if (name === 'harvest') {
+    // Ripen phase: stop planting for 15 s so the beds fill with mature,
+    // glowing crops instead of fresh sprouts.
+    w._noPlant = true;
+    for (let s = 0; s < 15 / STEP; s++) {
+      autopilot(w, STEP);
+      stepWorld(w, STEP);
+      if (w.over) break;
+    }
+    w._noPlant = false;
+  }
+  if (name === 'end' && !w.over) { // play to the end of the year
+    for (let s = 0; s < (YEAR_LEN - w.yearTime) / STEP; s++) {
+      autopilot(w, STEP);
+      stepWorld(w, STEP);
+      if (w.over) break;
+    }
+  }
+  return w.screen;
+}
+
+// ---------------------------------------------------------------- boot
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : 20261201;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const status = document.getElementById('status');
+canvas.width = W; canvas.height = H;
+
+const world = createWorld(seed);
+function readBest() {
+  try { return Number.parseInt(window.localStorage.getItem('bloom-acres.best') ?? '0', 10) || 0; } catch (e) { return 0; }
+}
+function saveBest(v) {
+  try { window.localStorage.setItem('bloom-acres.best', String(v)); } catch (e) { /* storage off */ }
+}
+world.best = readBest();
+
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * scale) + 'px';
+  canvas.style.height = Math.floor(H * scale) + 'px';
+  canvas.style.left = Math.floor((window.innerWidth - W * scale) / 2) + 'px';
+  canvas.style.top = Math.floor((window.innerHeight - H * scale) / 2) + 'px';
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+function hitAt(x, y) {
+  for (let i = HITS.length - 1; i >= 0; i--) {
+    const h = HITS[i];
+    if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) return h;
+  }
+  return null;
+}
+function announce(msg) { status.textContent = msg; }
+
+function startGame() {
+  const fresh = createWorld((Math.random() * 4294967296) | 0);
+  const best = world.best;
+  Object.keys(fresh).forEach((k) => { world[k] = fresh[k]; });
+  world._seasonShown = 0;
+  world.best = best;
+  world.screen = 'play';
+  announce('Playing. Plant seeds, water them, harvest before Winter ends.');
+}
+function endGameCheck() {
+  if (world.over && world.earned > world.best) { world.best = world.earned; saveBest(world.best); }
+}
+
+canvas.addEventListener('mousemove', (e) => {
+  const p = toLogical(e);
+  const h = hitAt(p.x, p.y);
+  world.hover = h;
+  canvas.style.cursor = h ? 'pointer' : 'default';
+});
+canvas.addEventListener('click', (e) => {
+  AudioSys.init();
+  if (world.screen === 'title') { startGame(); return; }
+  if (world.screen === 'over') { startGame(); return; }
+  const p = toLogical(e);
+  const h = hitAt(p.x, p.y);
+  if (!h) return;
+  if (h.action === 'plot') {
+    if (world.screen !== 'play') return;
+    applyTool(world, h.arg);
+  } else if (h.action === 'buy') buySeed(world, h.arg);
+  else if (h.action === 'selectSeed') {
+    if (world.seeds[h.arg] > 0) { world.selectedSeed = h.arg; world.tool = h.arg; AudioSys.click(); }
+    else { say(world, 'No ' + CROPS[h.arg].name + ' seeds — press BUY first'); AudioSys.error(); }
+  } else if (h.action === 'tool') { world.tool = h.arg; AudioSys.click(); }
+  else if (h.action === 'upgrade') buyUpgrade(world, h.arg);
+  else if (h.action === 'pause') { world.screen = world.screen === 'paused' ? 'play' : 'paused'; AudioSys.click(); }
+  else if (h.action === 'speed') { world.speed = world.speed === 2 ? 1 : 2; AudioSys.click(); }
+  else if (h.action === 'sound') { AudioSys.muted = !AudioSys.muted; AudioSys.click(); }
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === ' ') {
+    e.preventDefault();
+    AudioSys.init();
+    if (world.screen === 'title' || world.screen === 'over') startGame();
+    else if (world.screen === 'play') world.screen = 'paused';
+    else if (world.screen === 'paused') world.screen = 'play';
+    return;
+  }
+  if (world.screen !== 'play') return;
+  const n = Number.parseInt(e.key, 10);
+  if (n >= 1 && n <= 6) {
+    const key = CROP_KEYS[n - 1];
+    if (world.seeds[key] > 0) { world.selectedSeed = key; world.tool = key; }
+    else say(world, 'No ' + CROPS[key].name + ' seeds — press BUY first');
+  } else if (e.key === 'w' || e.key === 'W') world.tool = 'can';
+  else if (e.key === 'f' || e.key === 'F') world.tool = 'fert';
+  else if (e.key === 'x' || e.key === 'X') world.tool = 'shovel';
+  else if (e.key === 'm' || e.key === 'M') AudioSys.muted = !AudioSys.muted;
+});
+
+function runShot(name) {
+  const screen = stageShot(name, world);
+  let painted = 0;
+  function paint() {
+    draw(ctx, world);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function runGame() {
+  let last = performance.now();
+  let acc = 0;
+  announce('Bloom Acres. Press Space or click to start.');
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = Math.min((now - last) / 1000, 0.25);
+    last = now;
+    if (world.screen === 'play') {
+      acc += dt * world.speed;
+      let guard = 0;
+      while (acc >= STEP && guard++ < 600) {
+        autopilotIdle(world);
+        stepWorld(world, STEP);
+        acc -= STEP;
+        if (world.over) { endGameCheck(); acc = 0; break; }
+      }
+      AudioSys.musicTick(now / 1000);
+    } else if (world.screen === 'over') {
+      world.time += dt;
+      // Confetti rain on a win.
+      if (world.won && Math.random() < 0.3) {
+        world.particles.push({ x: Math.random() * W, y: -10, vx: (Math.random() - 0.5) * 40, vy: 60 + Math.random() * 80, t: 0, life: 3, col: ['#ffd94a', '#ff8fb0', '#7ed957', '#5fb2ef'][Math.floor(Math.random() * 4)], r: 3 + Math.random() * 3 });
+      }
+      for (const pt of world.particles) { pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; }
+      world.particles = world.particles.filter((pt) => pt.t < pt.life);
+    } else if (world.screen === 'title') {
+      world.time += dt;
+      // Title idle: clouds drift, crops sway.
+      if (!world.clouds.length) for (let i = 0; i < 4; i++) world.clouds.push({ x: Math.random() * W, y: 30 + Math.random() * 90, s: 0.7 + Math.random() * 0.7, v: 6 + Math.random() * 8 });
+      for (const c of world.clouds) { c.x += c.v * dt; if (c.x > W + 120) { c.x = -120; c.y = 30 + Math.random() * 90; } }
+    }
+    draw(ctx, world);
+  }
+  requestAnimationFrame(frame);
+}
+
+// The gardener's can drips while it is the selected tool: a little life
+// in the garden even when the player is thinking.
+function autopilotIdle(w) {
+  if (w.tool === 'can' && w.screen === 'play' && Math.random() < 0.02) {
+    w.particles.push({ x: 88 + Math.random() * 8, y: 516, vx: 10, vy: 70, t: 0, life: 0.5, col: '#5fb2ef', r: 2.5 });
+  }
+}
+
+if (shot) runShot(shot);
+else {
+  demoGarden(world); // the title screen shows a lived-in garden behind it
+  runGame();
+}
+</script>
+</body>
+</html>
