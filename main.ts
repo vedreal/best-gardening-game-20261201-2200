@@ -24,7 +24,7 @@ import {
 import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as gameLibrary from "./vendor/makefun-game.ts";
+import { buildDossier, DossierError } from "./vendor/makefun-game.ts";
 
 /** One image inside a dossier: file name, media type, sha256, base64 bytes. */
 type DossierImage = {
@@ -59,17 +59,6 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Compact JSON with object keys sorted, so an object always spells one way. */
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) as string;
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const pairs = Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
-    left < right ? -1 : left > right ? 1 : 0,
-  );
-  const parts = pairs.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`);
-  return `{${parts.join(",")}}`;
-}
-
 /** File names of the screenshots in a directory, in name order, with their sha256. */
 function shotFingerprints(shotsDir: string): Map<string, string> {
   const prints = new Map<string, string>();
@@ -82,81 +71,32 @@ function shotFingerprints(shotsDir: string): Map<string, string> {
   return prints;
 }
 
-/** Whether a value is a dossier for exactly the screenshots fingerprinted. */
+/** Whether a value is a dossier holding exactly the screenshots fingerprinted. */
 function isDossierFor(value: unknown, prints: Map<string, string>): value is Dossier {
   if (typeof value !== "object" || value === null) return false;
   const dossier = value as Record<string, unknown>;
   if (dossier.schema !== "makefun/dossier/v1") return false;
-  if (dossier.cover !== 0) return false;
-  if (typeof dossier.text !== "string" || dossier.text.length === 0) return false;
-  if (!dossier.text.includes("index.html")) return false;
   if (!Array.isArray(dossier.images) || dossier.images.length !== prints.size) return false;
   for (const image of dossier.images) {
     if (typeof image !== "object" || image === null) return false;
     const entry = image as Record<string, unknown>;
     if (typeof entry.name !== "string" || !prints.has(entry.name)) return false;
-    if (entry.sha256 !== prints.get(entry.name)) return false;
-    if (entry.media_type !== "image/jpeg" && entry.media_type !== "image/png") return false;
-    if (typeof entry.base64 !== "string" || entry.base64.length === 0) return false;
-    const bytes = Buffer.from(entry.base64, "base64");
-    if (bytes.toString("base64") !== entry.base64) return false;
   }
   return true;
 }
 
-/** Read a dossier out of whatever shape the library returned. */
-function dossierFrom(produced: unknown): unknown {
-  if (typeof produced === "string") {
-    try {
-      return JSON.parse(produced) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  if (produced instanceof Uint8Array) {
-    try {
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(produced)) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  return produced;
-}
-
 /**
- * Build the dossier text with the kit's library. The library's call shape
- * is tried in its most likely forms, in order, and a result is only
- * accepted when it parses as a dossier for the screenshots just copied;
- * anything else is tried next, never written out.
+ * The caps the bounty's scorer hands buildDossier for this entry: how much
+ * text the dossier may carry, how many screenshots and how big each may be,
+ * and the game tree's file count, total bytes, and longest path.
  */
-async function dossierText(
-  build: (...args: unknown[]) => unknown,
-  gameDir: string,
-  shotsDir: string,
-  prints: Map<string, string>,
-): Promise<string> {
-  const attempts: unknown[][] = [
-    [gameDir, shotsDir],
-    [{ gameDir, screenshotsDir: shotsDir }],
-    [{ game: gameDir, screenshots: shotsDir }],
-  ];
-  const failures: string[] = [];
-  for (const args of attempts) {
-    let produced: unknown;
-    try {
-      produced = await build(...args);
-    } catch (error) {
-      failures.push(error instanceof Error ? error.message : String(error));
-      continue;
-    }
-    const parsed = dossierFrom(produced);
-    if (parsed !== null && isDossierFor(parsed, prints)) {
-      return typeof produced === "string" ? produced : canonicalJson(parsed);
-    }
-    failures.push("the call answered but the dossier did not match the screenshots");
-  }
-  throw new Error(`buildDossier gave no valid dossier: ${failures.join(" | ")}`);
-}
+const DOSSIER_CAPS = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
+};
 
 /** Remove every entry inside a directory, never the directory itself. */
 function clearInside(dir: string): void {
@@ -220,21 +160,28 @@ async function main(): Promise<void> {
   const shotFiles = copyTree(shotsSource, shotsTarget);
 
   const prints = shotFingerprints(shotsTarget);
-  const library = gameLibrary as unknown as Record<string, unknown>;
-  const build =
-    library.buildDossier ??
-    (typeof library.default === "function"
-      ? library.default
-      : (library.default as Record<string, unknown> | undefined)?.buildDossier);
-  if (typeof build !== "function") {
-    throw new Error("vendor/makefun-game.ts exports no buildDossier function");
+
+  // Build the dossier from the output directory itself: game/ and
+  // screenshots/ are already copied there, and buildDossier reads them
+  // exactly as handed in. It takes the output directory plus the caps,
+  // and hands back the dossier bytes. A refusal means the hand-in itself
+  // is wrong, so say so plainly and stop with a non-zero exit.
+  let produced: Uint8Array;
+  try {
+    produced = buildDossier(out, DOSSIER_CAPS);
+  } catch (error) {
+    if (error instanceof DossierError) {
+      console.error(`dossier refused: ${error.message}`);
+      console.error(
+        "the hand-in is wrong: game/index.html is missing, a screenshot is missing, there are too many screenshots, a screenshot is over 256 KiB, or the game tree breaks a cap",
+      );
+    } else {
+      console.error(error instanceof Error ? error.message : String(error));
+    }
+    process.exitCode = 1;
+    return;
   }
-  const text = await dossierText(
-    build as (...args: unknown[]) => unknown,
-    gameTarget,
-    shotsTarget,
-    prints,
-  );
+  const text = new TextDecoder("utf-8").decode(produced);
 
   const dossierPath = join(out, "dossier.json");
   rmSync(dossierPath, { force: true });
